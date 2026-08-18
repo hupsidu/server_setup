@@ -39,6 +39,7 @@ mirror -R --verbose --delete-first=no \
   --include-glob api.php \
   --include-glob README.md \
   ./ "${REMOTE_DIR}"
+mirror -R --verbose ./vendor "${REMOTE_DIR%/}/vendor"
 mirror -R --verbose ./data "${REMOTE_DIR%/}/data"
 bye
 BYE

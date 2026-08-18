@@ -806,10 +806,294 @@ function buildPrintView() {
     root.appendChild(pg);
   });
 }
-function doExport() {
+function printExport() {
   buildPrintView();
   $("#exportModal").hidden = true;
   setTimeout(() => window.print(), 60);
+}
+
+/* ================= High-quality PDF export (for epubli) =================
+   Each page is rendered to a 300-DPI canvas and placed, one page per sheet,
+   into a PDF sized to the exact trim + 3 mm bleed. Rasterising the page
+   flattens all transparency and embeds fonts/photos, which is exactly what
+   epubli's photo-book upload expects. */
+
+const DPI = 300;
+const MM_PER_IN = 25.4;
+
+/* epubli photo-book trim sizes, grouped by the book's on-screen shape.
+   `match:true` means the size has the same aspect as the design (edge-to-edge,
+   no letterboxing). Sizes in millimetres. */
+const EPUBLI_SIZES = {
+  square: [
+    { label: "21 × 21 cm — epubli square",      w: 210, h: 210, match: true },
+    { label: "30 × 30 cm — epubli square XL",    w: 300, h: 300, match: true },
+  ],
+  landscape: [
+    { label: "28 × 21 cm — landscape (fits 4:3)", w: 280, h: 210, match: true },
+    { label: "A4 landscape · 29.7 × 21 cm",       w: 297, h: 210, match: false },
+  ],
+  portrait: [
+    { label: "21 × 28 cm — portrait (fits 3:4)",  w: 210, h: 280, match: true },
+    { label: "A4 portrait · 21 × 29.7 cm",        w: 210, h: 297, match: false },
+  ],
+};
+
+const imgCache = {};
+let _S = 1;          // logical→device scale for the current page render
+let _pageWpx = 1000; // media width in px (for shadow/border proportions)
+
+function loadImg(src) {
+  return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+}
+async function preloadAll(pages) {
+  const srcs = new Set();
+  pages.forEach((p) => p.elements.forEach((e) => { if (e.type === "photo" && e.src) srcs.add(e.src); }));
+  await Promise.all([...srcs].map(async (s) => { if (!imgCache[s]) { try { imgCache[s] = await loadImg(s); } catch (_) {} } }));
+}
+async function ensureFonts(pages) {
+  try {
+    await document.fonts.ready;
+    const specs = new Set();
+    pages.forEach((p) => p.elements.forEach((e) => {
+      if (e.type === "text") specs.add(`${e.italic ? "italic " : ""}${e.bold ? "700" : "400"} 40px ${e.font}`);
+    }));
+    await Promise.all([...specs].map((s) => document.fonts.load(s).catch(() => {})));
+  } catch (_) {}
+}
+
+/* --- background painting (solids + the preset gradients) --- */
+function firstColor(v) { const m = String(v).match(/#[0-9a-fA-F]{3,8}/); return m ? m[0] : "#ffffff"; }
+function makeGradient(ctx, W, H, v) {
+  try {
+    const cols = v.match(/#[0-9a-fA-F]{3,8}/g) || [];
+    if (cols.length < 2) return null;
+    let g;
+    if (v.indexOf("linear") === 0) {
+      const am = v.match(/(-?\d+(?:\.\d+)?)deg/);
+      const rad = (am ? parseFloat(am[1]) : 180) * Math.PI / 180;
+      const dx = Math.sin(rad), dy = -Math.cos(rad);
+      const len = Math.abs(W * Math.sin(rad)) + Math.abs(H * Math.cos(rad));
+      const cx = W / 2, cy = H / 2;
+      g = ctx.createLinearGradient(cx - dx * len / 2, cy - dy * len / 2, cx + dx * len / 2, cy + dy * len / 2);
+    } else {
+      const pm = v.match(/at\s+(\d+)%\s+(\d+)%/);
+      const cx = (pm ? +pm[1] / 100 : 0.5) * W, cy = (pm ? +pm[2] / 100 : 0.5) * H;
+      const r = Math.max(Math.hypot(cx, cy), Math.hypot(W - cx, cy), Math.hypot(cx, H - cy), Math.hypot(W - cx, H - cy));
+      g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+    }
+    cols.forEach((c, i) => g.addColorStop(i / (cols.length - 1), c));
+    return g;
+  } catch (_) { return null; }
+}
+function paintBg(ctx, W, H, bg) {
+  let fill = "#ffffff";
+  if (bg) {
+    const v = bg.value || "#ffffff";
+    if (bg.type === "gradient" && /gradient/.test(v)) fill = makeGradient(ctx, W, H, v) || firstColor(v);
+    else fill = v;
+  }
+  ctx.fillStyle = fill;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function roundRectPath(ctx, x, y, w, h, r) {
+  r = Math.max(0, Math.min(r, Math.min(w, h) / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+/* pre-wrap-ish word wrapping with long-word breaking, matching the editor */
+function wrapText(ctx, text, maxW) {
+  const out = [];
+  const breakWord = (w) => {
+    let cur = "";
+    for (const ch of w) {
+      if (cur && ctx.measureText(cur + ch).width > maxW) { out.push(cur); cur = ch; }
+      else cur += ch;
+    }
+    return cur;
+  };
+  for (const para of String(text).split("\n")) {
+    const words = para.split(" ");
+    let line = "";
+    for (const w of words) {
+      const test = line ? line + " " + w : w;
+      if (ctx.measureText(test).width <= maxW) { line = test; continue; }
+      if (line) { out.push(line); line = ""; }
+      if (ctx.measureText(w).width > maxW) line = breakWord(w); else line = w;
+    }
+    out.push(line);
+  }
+  return out;
+}
+
+function drawPhoto(ctx, e, ew, eh) {
+  const radius = (e.radius || 0) * _S;
+  if (e.shadow) {
+    ctx.save();
+    ctx.shadowColor = "rgba(20,31,49,0.28)";
+    ctx.shadowBlur = 0.024 * _pageWpx;
+    ctx.shadowOffsetY = 0.01 * _pageWpx;
+    ctx.fillStyle = e.framed ? "#ffffff" : "#e7e7ea";
+    roundRectPath(ctx, 0, 0, ew, eh, radius); ctx.fill();
+    ctx.restore();
+  }
+  if (!e.src || !imgCache[e.src]) return; // empty frames print as background
+  const img = imgCache[e.src];
+  const bw = e.framed ? 0.006 * _pageWpx : 0;
+  if (e.framed) { ctx.save(); roundRectPath(ctx, 0, 0, ew, eh, radius); ctx.fillStyle = "#ffffff"; ctx.fill(); ctx.restore(); }
+  const ix = bw, iy = bw, iw = ew - 2 * bw, ih = eh - 2 * bw;
+  ctx.save();
+  roundRectPath(ctx, ix, iy, iw, ih, Math.max(0, radius - bw));
+  ctx.clip();
+  const nw = img.naturalWidth, nh = img.naturalHeight;
+  const cover = Math.max(iw / nw, ih / nh);
+  const covW = nw * cover, covH = nh * cover;
+  ctx.translate(ix + iw / 2, iy + ih / 2);
+  ctx.scale(e.cropScale || 1, e.cropScale || 1);
+  ctx.translate((e.cropX || 0) / 100 * iw, (e.cropY || 0) / 100 * ih);
+  ctx.drawImage(img, -covW / 2, -covH / 2, covW, covH);
+  ctx.restore();
+}
+
+function drawTextEl(ctx, e, ew) {
+  const size = e.size * _S;
+  ctx.font = `${e.italic ? "italic " : ""}${e.bold ? "700" : "400"} ${size}px ${e.font}`;
+  ctx.fillStyle = e.color || "#000000";
+  ctx.textBaseline = "top";
+  ctx.textAlign = e.align === "center" ? "center" : (e.align === "right" ? "right" : "left");
+  const lh = size * (e.lineHeight || 1.3);
+  const x = e.align === "center" ? ew / 2 : (e.align === "right" ? ew : 0);
+  let y = (lh - size) / 2; // half-leading above the first line, as in CSS
+  for (const ln of wrapText(ctx, e.text || "", ew)) { ctx.fillText(ln, x, y); y += lh; }
+}
+
+function drawElement(ctx, e) {
+  const ew = e.w * _S, eh = e.h * _S;
+  ctx.save();
+  ctx.translate((e.x + e.w / 2) * _S, (e.y + e.h / 2) * _S);
+  if (e.rot) ctx.rotate(e.rot * Math.PI / 180);
+  const sx = Math.cos((e.tiltY || 0) * Math.PI / 180), sy = Math.cos((e.tiltX || 0) * Math.PI / 180);
+  if (sx !== 1 || sy !== 1) ctx.scale(sx || 0.02, sy || 0.02); // foreshorten approximation of 3-D tilt
+  ctx.translate(-ew / 2, -eh / 2);
+  if (e.type === "photo") drawPhoto(ctx, e, ew, eh); else drawTextEl(ctx, e, ew);
+  ctx.restore();
+}
+
+function renderPageToCanvas(pageObj, geo) {
+  const { mediaWpx, mediaHpx, mode } = geo;
+  const cv = document.createElement("canvas");
+  cv.width = mediaWpx; cv.height = mediaHpx;
+  const ctx = cv.getContext("2d");
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "high";
+  paintBg(ctx, mediaWpx, mediaHpx, pageObj.background);
+  const bh = baseH();
+  _S = mode === "cover" ? Math.max(mediaWpx / BASE_W, mediaHpx / bh) : Math.min(mediaWpx / BASE_W, mediaHpx / bh);
+  _pageWpx = mediaWpx;
+  const offX = (mediaWpx - BASE_W * _S) / 2, offY = (mediaHpx - bh * _S) / 2;
+  ctx.save();
+  ctx.translate(offX, offY);
+  for (const e of pageObj.elements) drawElement(ctx, e);
+  ctx.restore();
+  return cv;
+}
+
+/* Build the whole book as a jsPDF document. onProgress(fraction). */
+async function exportPDF(opts, onProgress) {
+  if (!window.jspdf || !window.jspdf.jsPDF) throw new Error("PDF engine failed to load");
+  const { jsPDF } = window.jspdf;
+  const { trimW, trimH, bleed, quality } = opts;
+  const mediaWmm = trimW + 2 * bleed, mediaHmm = trimH + 2 * bleed;
+  const pxPerMM = DPI / MM_PER_IN;
+  const mediaWpx = Math.round(mediaWmm * pxPerMM), mediaHpx = Math.round(mediaHmm * pxPerMM);
+  const A = FORMATS[project.format].w / FORMATS[project.format].h;
+  const mode = Math.abs(A - mediaWmm / mediaHmm) < 0.02 ? "cover" : "contain";
+  const orientation = mediaWmm >= mediaHmm ? "landscape" : "portrait";
+
+  await ensureFonts(project.pages);
+  await preloadAll(project.pages);
+
+  const pdf = new jsPDF({ unit: "mm", format: [mediaWmm, mediaHmm], orientation, compress: true });
+  const geo = { mediaWpx, mediaHpx, mode };
+  for (let i = 0; i < project.pages.length; i++) {
+    if (i > 0) pdf.addPage([mediaWmm, mediaHmm], orientation);
+    const cv = renderPageToCanvas(project.pages[i], geo);
+    const hasPhoto = project.pages[i].elements.some((e) => e.type === "photo" && e.src);
+    if (hasPhoto) pdf.addImage(cv.toDataURL("image/jpeg", quality), "JPEG", 0, 0, mediaWmm, mediaHmm, undefined, "SLOW");
+    else pdf.addImage(cv.toDataURL("image/png"), "PNG", 0, 0, mediaWmm, mediaHmm, undefined, "SLOW");
+    if (onProgress) onProgress((i + 1) / project.pages.length);
+    await new Promise((r) => setTimeout(r, 0)); // keep the UI responsive
+  }
+  pdf.setProperties({ title: project.title || "Photo book", creator: "Bindery", subject: "epubli photo book" });
+  return pdf;
+}
+
+/* --- export dialog wiring --- */
+function currentExportGeo() {
+  const sizes = EPUBLI_SIZES[project.format];
+  const v = $("#exSize").value;
+  let trimW, trimH;
+  if (v === "custom") { trimW = clamp(+$("#exCustomW").value || 210, 20, 700); trimH = clamp(+$("#exCustomH").value || 210, 20, 700); }
+  else { const s = sizes[+v] || sizes[0]; trimW = s.w; trimH = s.h; }
+  return { trimW, trimH, bleed: +$("#exBleed").value, quality: +$("#exQuality").value };
+}
+function refreshExportUI() {
+  const sel = $("#exSize"); sel.innerHTML = "";
+  EPUBLI_SIZES[project.format].forEach((s, i) => { const o = document.createElement("option"); o.value = i; o.textContent = s.label; sel.appendChild(o); });
+  const oc = document.createElement("option"); oc.value = "custom"; oc.textContent = "Custom size…"; sel.appendChild(oc);
+  sel.value = "0";
+  updateExportSummary();
+}
+function updateExportSummary() {
+  $("#exCustomWrap").hidden = $("#exSize").value !== "custom";
+  const { trimW, trimH, bleed } = currentExportGeo();
+  const mW = trimW + 2 * bleed, mH = trimH + 2 * bleed, px = DPI / MM_PER_IN;
+  const n = project.pages.length;
+  $("#exSummary").innerHTML =
+    `<b>${n}</b> page${n > 1 ? "s" : ""} · trim <b>${trimW} × ${trimH} mm</b>` +
+    (bleed ? ` + ${bleed} mm bleed → <b>${mW} × ${mH} mm</b>` : "") +
+    ` · 300 DPI (<b>${Math.round(mW * px)} × ${Math.round(mH * px)} px</b> per page)`;
+  const warns = [];
+  const A = FORMATS[project.format].w / FORMATS[project.format].h;
+  if (Math.abs(A - mW / mH) >= 0.02)
+    warns.push("This size doesn’t match your book’s shape — pages are centred with background bars (no stretching). Pick a matching size for edge-to-edge prints.");
+  let low = 0;
+  project.pages.forEach((p) => p.elements.forEach((e) => {
+    if (e.type === "photo" && e.src && imgCache[e.src]) {
+      const frameWmm = e.w / BASE_W * trimW;
+      if (frameWmm > 0 && imgCache[e.src].naturalWidth / (frameWmm / MM_PER_IN) < 150) low++;
+    }
+  }));
+  if (low) warns.push(`${low} photo${low > 1 ? "s fall" : " falls"} below ~150 DPI at this size and may look soft in print.`);
+  const wEl = $("#exWarn");
+  if (warns.length) { wEl.hidden = false; wEl.innerHTML = warns.map((w) => "⚠ " + w).join("<br>"); }
+  else wEl.hidden = true;
+}
+function setExBar(f, txt) { $("#exBarFill").style.width = Math.round(f * 100) + "%"; if (txt) $("#exPText").textContent = txt; }
+async function runExport() {
+  const btns = ["#exportGo", "#exportCancel", "#exportPrint"].map($);
+  btns.forEach((b) => (b.disabled = true));
+  $("#exProgress").hidden = false; setExBar(0.02, "Rendering pages…");
+  try {
+    const pdf = await exportPDF(currentExportGeo(), (f) => setExBar(f, `Rendering pages… ${Math.round(f * 100)}%`));
+    setExBar(1, "Saving file…");
+    const name = ((project.title || "photobook").replace(/[^\w\- ]+/g, "").trim().replace(/\s+/g, "-") || "photobook") + ".pdf";
+    pdf.save(name);
+    toast("PDF exported — ready to upload to epubli.");
+    $("#exportModal").hidden = true;
+  } catch (err) {
+    console.error(err);
+    toast("PDF export failed: " + ((err && err.message) || err));
+  } finally {
+    btns.forEach((b) => (b.disabled = false));
+    $("#exProgress").hidden = true; setExBar(0, "");
+  }
 }
 
 /* ---------------- toast ---------------- */
@@ -840,9 +1124,19 @@ function wireGlobal() {
   $("#openBtn").addEventListener("click", () => $("#openFile").click());
   $("#openFile").addEventListener("change", (e) => { if (e.target.files[0]) openFile(e.target.files[0]); e.target.value=""; });
 
-  $("#exportBtn").addEventListener("click", () => { $("#exportModal").hidden = false; });
+  $("#exportBtn").addEventListener("click", async () => {
+    $("#exportModal").hidden = false;
+    refreshExportUI();
+    await preloadAll(project.pages); // so low-resolution warnings can be computed
+    updateExportSummary();
+  });
   $("#exportCancel").addEventListener("click", () => { $("#exportModal").hidden = true; });
-  $("#exportGo").addEventListener("click", doExport);
+  $("#exportGo").addEventListener("click", runExport);
+  $("#exportPrint").addEventListener("click", printExport);
+  ["#exSize", "#exBleed", "#exQuality", "#exCustomW", "#exCustomH"].forEach((s) => {
+    const node = $(s);
+    if (node) { node.addEventListener("input", updateExportSummary); node.addEventListener("change", updateExportSummary); }
+  });
 
   // templates menu
   const menu = $("#templatesMenu");
@@ -897,4 +1191,12 @@ function init() {
   markDirty(false);
 }
 document.addEventListener("DOMContentLoaded", init);
+
+/* Small programmatic API (also used by automated tests): build the current
+   book as a PDF and hand back the jsPDF document. */
+window.Bindery = {
+  get project() { return project; },
+  set project(p) { if (p && p.pages) { project = p; currentPageIndex = 0; computeScale(); render(); renderSpines(); refreshInspector(); } },
+  exportPDF, renderPageToCanvas, preloadAll,
+};
 })();

@@ -248,19 +248,61 @@
 
 <!-- Export dialog -->
 <div class="modal-back" id="exportModal" hidden>
-  <div class="modal">
-    <h2>Export book</h2>
-    <p>Your browser's print dialog opens next. Choose <b>Save as PDF</b> as the destination, set margins to <b>None</b>, and enable <b>Background graphics</b> so colours and photos come through.</p>
+  <div class="modal export-modal">
+    <h2>Export book as PDF</h2>
+    <p class="modal-sub">Print-ready PDF for <b>epubli</b>: 300&nbsp;DPI, 3&nbsp;mm bleed, single pages, colours flattened (no transparency).</p>
+
+    <div class="ex-grid">
+      <div class="field">
+        <label>Page size (trim)</label>
+        <select id="exSize" class="select"></select>
+      </div>
+      <div class="field">
+        <label>Bleed</label>
+        <select id="exBleed" class="select">
+          <option value="3">epubli — 3&nbsp;mm all sides</option>
+          <option value="0">None — trim only</option>
+        </select>
+      </div>
+      <div class="field ex-custom" id="exCustomWrap" hidden>
+        <label>Custom trim (mm)</label>
+        <div class="color-row">
+          <input type="number" id="exCustomW" class="hex" min="50" max="700" step="1" value="210" />
+          <span class="ex-x">×</span>
+          <input type="number" id="exCustomH" class="hex" min="50" max="700" step="1" value="210" />
+        </div>
+      </div>
+      <div class="field">
+        <label>Photo quality</label>
+        <select id="exQuality" class="select">
+          <option value="0.96">Maximum</option>
+          <option value="0.9" selected>High — smaller file</option>
+        </select>
+      </div>
+    </div>
+
+    <div id="exSummary" class="ex-summary"></div>
+    <div id="exWarn" class="ex-warn" hidden></div>
+
+    <div id="exProgress" class="ex-progress" hidden>
+      <div class="ex-bar"><span id="exBarFill"></span></div>
+      <div class="ex-ptext" id="exPText">Preparing…</div>
+    </div>
+
     <div class="modal-actions">
       <button class="btn ghost" id="exportCancel">Cancel</button>
-      <button class="btn solid" id="exportGo">Open print dialog</button>
+      <button class="btn ghost" id="exportPrint" title="Use the browser's own print-to-PDF instead">Print…</button>
+      <button class="btn solid" id="exportGo">Download PDF</button>
     </div>
+    <p class="hint ex-epubli">Then upload it at <b>epubli.com</b> → Fotobuch → “PDF hochladen”.
+      <a href="https://www.epubli.com/buch/fotobuch-drucken" target="_blank" rel="noopener">Open epubli ↗</a></p>
   </div>
 </div>
 
 <div id="printRoot" class="print-root" aria-hidden="true"></div>
 <div id="toast" class="toast" hidden></div>
 
+<script src="vendor/jspdf.umd.min.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
