@@ -1,0 +1,3 @@
+# Block direct web access to stored book files.
+Require all denied
+Deny from all
