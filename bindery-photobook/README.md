@@ -37,11 +37,22 @@ database required). PHP 8 is used only for the *optional* server-side save.
      centred with background bars rather than stretched).
 3. Leave **Bleed** on **epubli — 3 mm** (the file is exported 6 mm wider/taller
    than the trim; epubli trims 3 mm off each edge).
-4. Pick **Photo quality** (High = smaller file, Maximum = best) and click
-   **Download PDF**.
-5. Go to **[epubli.com](https://www.epubli.com/buch/fotobuch-drucken)** →
-   *Fotobuch* → **PDF hochladen**, upload the file, check epubli's on-screen
-   *Druckvorschau*, and order.
+4. Pick **Photo quality** (High = smaller file, Maximum = best).
+5. Download either:
+   - **Interior PDF** — just the content pages, or
+   - **epubli package (.zip)** — an all-in-one bundle containing
+     `interior.pdf`, a wraparound `cover.pdf` (back | spine | front — front is
+     page 1, back is the last page, spine is a solid bar with the book title),
+     and `README-epubli.txt` with the exact dimensions and upload steps.
+6. Go to **[epubli.com](https://www.epubli.com/buch/fotobuch-drucken)** →
+   *Fotobuch*, upload `interior.pdf` as the content and `cover.pdf` as the
+   cover, check epubli's on-screen *Druckvorschau*, and order.
+
+**Cover spine:** the package cover needs a spine width, which depends on your
+book's page count, paper and binding. Bindery pre-fills an estimate
+(~0.13 mm per leaf); for an exact fit, download epubli's cover template for
+your chosen product, set the **Cover spine (mm)** field to match, and
+re-export.
 
 Notes for print quality:
 
@@ -53,7 +64,8 @@ Notes for print quality:
 - Extreme 3-D **tilt** is approximated in the PDF (canvas can't do true
   perspective); small leans reproduce faithfully.
 - The PDF engine is bundled locally in `vendor/` (jsPDF, MIT licence) — no CDN,
-  works offline.
+  works offline. The `.zip` package is built with a tiny built-in store-only ZIP
+  writer, so there are no extra dependencies.
 
 Keyboard: **Ctrl/Cmd+Z / Shift+Z** undo/redo · **Ctrl/Cmd+S** save ·
 **Ctrl/Cmd+D** duplicate element · **Delete** remove · **Arrows** nudge ·

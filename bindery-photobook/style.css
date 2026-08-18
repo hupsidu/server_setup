@@ -279,6 +279,8 @@ input[type=range]::-moz-range-thumb{width:16px;height:16px;border-radius:50%;
 .ex-epubli{margin-top:14px}
 .ex-epubli a{color:var(--brass);font-weight:600;text-decoration:none}
 .ex-epubli a:hover{text-decoration:underline}
+.ex-cover-note{margin:10px 0 0}
+.export-modal .modal-actions{flex-wrap:wrap}
 .modal-actions .btn[disabled]{opacity:.5;pointer-events:none}
 @media (max-width:520px){ .ex-grid{grid-template-columns:1fr} }
 

@@ -1041,24 +1041,28 @@ function currentExportGeo() {
   let trimW, trimH;
   if (v === "custom") { trimW = clamp(+$("#exCustomW").value || 210, 20, 700); trimH = clamp(+$("#exCustomH").value || 210, 20, 700); }
   else { const s = sizes[+v] || sizes[0]; trimW = s.w; trimH = s.h; }
-  return { trimW, trimH, bleed: +$("#exBleed").value, quality: +$("#exQuality").value };
+  const spine = clamp(+$("#exSpine").value || estimateSpine(project.pages.length), 1, 80);
+  return { trimW, trimH, bleed: +$("#exBleed").value, quality: +$("#exQuality").value, spine };
 }
 function refreshExportUI() {
   const sel = $("#exSize"); sel.innerHTML = "";
   EPUBLI_SIZES[project.format].forEach((s, i) => { const o = document.createElement("option"); o.value = i; o.textContent = s.label; sel.appendChild(o); });
   const oc = document.createElement("option"); oc.value = "custom"; oc.textContent = "Custom size…"; sel.appendChild(oc);
   sel.value = "0";
+  $("#exSpine").value = estimateSpine(project.pages.length);
   updateExportSummary();
 }
 function updateExportSummary() {
   $("#exCustomWrap").hidden = $("#exSize").value !== "custom";
-  const { trimW, trimH, bleed } = currentExportGeo();
+  const { trimW, trimH, bleed, spine } = currentExportGeo();
   const mW = trimW + 2 * bleed, mH = trimH + 2 * bleed, px = DPI / MM_PER_IN;
+  const coverW = trimW * 2 + spine + 2 * bleed, coverH = trimH + 2 * bleed;
   const n = project.pages.length;
   $("#exSummary").innerHTML =
     `<b>${n}</b> page${n > 1 ? "s" : ""} · trim <b>${trimW} × ${trimH} mm</b>` +
     (bleed ? ` + ${bleed} mm bleed → <b>${mW} × ${mH} mm</b>` : "") +
-    ` · 300 DPI (<b>${Math.round(mW * px)} × ${Math.round(mH * px)} px</b> per page)`;
+    ` · 300 DPI (<b>${Math.round(mW * px)} × ${Math.round(mH * px)} px</b>/page)` +
+    `<br>Package cover sheet: <b>${coverW} × ${coverH} mm</b> (incl. ${spine} mm spine)`;
   const warns = [];
   const A = FORMATS[project.format].w / FORMATS[project.format].h;
   if (Math.abs(A - mW / mH) >= 0.02)
@@ -1090,6 +1094,171 @@ async function runExport() {
   } catch (err) {
     console.error(err);
     toast("PDF export failed: " + ((err && err.message) || err));
+  } finally {
+    btns.forEach((b) => (b.disabled = false));
+    $("#exProgress").hidden = true; setExBar(0, "");
+  }
+}
+
+/* ================= "All-in-one" epubli package (.zip) =================
+   interior.pdf + cover.pdf + README-epubli.txt, zipped with a tiny built-in
+   store-only ZIP writer (PDFs are already compressed, so no deflate needed). */
+
+let _crcTable = null;
+function crc32(u8) {
+  if (!_crcTable) {
+    _crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1); _crcTable[n] = c >>> 0; }
+  }
+  let crc = 0xFFFFFFFF;
+  for (let i = 0; i < u8.length; i++) crc = (crc >>> 8) ^ _crcTable[(crc ^ u8[i]) & 0xFF];
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+function zipStore(files) {
+  const enc = new TextEncoder();
+  const parts = [], central = []; let offset = 0;
+  for (const f of files) {
+    const name = enc.encode(f.name), data = f.data, crc = crc32(data);
+    const lh = new Uint8Array(30 + name.length); const dv = new DataView(lh.buffer);
+    dv.setUint32(0, 0x04034b50, true); dv.setUint16(4, 20, true);
+    dv.setUint32(14, crc, true); dv.setUint32(18, data.length, true); dv.setUint32(22, data.length, true);
+    dv.setUint16(26, name.length, true); lh.set(name, 30);
+    parts.push(lh, data);
+    const cd = new Uint8Array(46 + name.length); const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true);
+    cv.setUint32(16, crc, true); cv.setUint32(20, data.length, true); cv.setUint32(24, data.length, true);
+    cv.setUint16(28, name.length, true); cv.setUint32(42, offset, true); cd.set(name, 46);
+    central.push(cd);
+    offset += lh.length + data.length;
+  }
+  let centralSize = 0; central.forEach((c) => (centralSize += c.length));
+  const eocd = new Uint8Array(22); const edv = new DataView(eocd.buffer);
+  edv.setUint32(0, 0x06054b50, true);
+  edv.setUint16(8, files.length, true); edv.setUint16(10, files.length, true);
+  edv.setUint32(12, centralSize, true); edv.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, eocd], { type: "application/zip" });
+}
+
+/* Softcover spine estimate: ~0.13 mm per leaf (2 pages/leaf, ~130 gsm). */
+function estimateSpine(pageCount) { return clamp(Math.round(Math.ceil(pageCount / 2) * 0.13 * 10) / 10, 2, 80); }
+
+function luminance(hex) {
+  const h = toHex(hex).slice(1); const r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+}
+function contrastColor(hex) { return luminance(hex) > 0.55 ? "#22252B" : "#FFFFFF"; }
+
+/* Wraparound cover: [ back | spine | front ], 3 mm bleed all round.
+   Front = page 1, back = last page, spine = solid colour + title. */
+function renderCoverToCanvas(opts) {
+  const { trimW, trimH, bleed, spine } = opts;
+  const pxPerMM = DPI / MM_PER_IN;
+  const Wpx = Math.round((trimW * 2 + spine + 2 * bleed) * pxPerMM);
+  const Hpx = Math.round((trimH + 2 * bleed) * pxPerMM);
+  const cv = document.createElement("canvas"); cv.width = Wpx; cv.height = Hpx;
+  const ctx = cv.getContext("2d"); ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "high";
+  const pages = project.pages, frontPage = pages[0], backPage = pages[pages.length - 1];
+  paintBg(ctx, Wpx, Hpx, frontPage.background);
+  const backWpx = Math.round((bleed + trimW) * pxPerMM);
+  const spineWpx = Math.round(spine * pxPerMM);
+  const frontXpx = backWpx + spineWpx;
+  const frontWpx = Wpx - frontXpx;
+  ctx.drawImage(renderPageToCanvas(backPage, { mediaWpx: backWpx, mediaHpx: Hpx, mode: "cover" }), 0, 0);
+  ctx.drawImage(renderPageToCanvas(frontPage, { mediaWpx: frontWpx, mediaHpx: Hpx, mode: "cover" }), frontXpx, 0);
+  const spineColor = firstColor((frontPage.background && frontPage.background.value) || "#1B2A41");
+  ctx.fillStyle = spineColor; ctx.fillRect(backWpx, 0, spineWpx, Hpx);
+  if (spine >= 7 && project.title) {
+    ctx.save();
+    ctx.translate(backWpx + spineWpx / 2, Hpx / 2); ctx.rotate(-Math.PI / 2);
+    ctx.font = `600 ${Math.min(spineWpx * 0.5, 46 * DPI / 96)}px 'Fraunces', Georgia, serif`;
+    ctx.fillStyle = contrastColor(spineColor); ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(project.title, 0, 0);
+    ctx.restore();
+  }
+  return cv;
+}
+function makeCoverPDF(opts) {
+  const { jsPDF } = window.jspdf;
+  const { trimW, trimH, bleed, spine, quality } = opts;
+  const Wmm = trimW * 2 + spine + 2 * bleed, Hmm = trimH + 2 * bleed;
+  const pdf = new jsPDF({ unit: "mm", format: [Wmm, Hmm], orientation: Wmm >= Hmm ? "landscape" : "portrait", compress: true });
+  pdf.addImage(renderCoverToCanvas(opts).toDataURL("image/jpeg", quality), "JPEG", 0, 0, Wmm, Hmm, undefined, "SLOW");
+  pdf.setProperties({ title: (project.title || "Photo book") + " — cover", creator: "Bindery" });
+  return pdf;
+}
+
+function buildEpubliReadme(opts) {
+  const { trimW, trimH, bleed, spine } = opts;
+  const iW = trimW + 2 * bleed, iH = trimH + 2 * bleed;
+  const cW = trimW * 2 + spine + 2 * bleed, cH = trimH + 2 * bleed;
+  const n = project.pages.length;
+  return [
+    `epubli print package — ${project.title || "Photo book"}`,
+    `Generated by Bindery`,
+    ``,
+    `CONTENTS`,
+    `  interior.pdf  the ${n} book page${n > 1 ? "s" : ""} (single pages)`,
+    `  cover.pdf     wraparound cover: back | spine | front`,
+    `  this file     upload notes`,
+    ``,
+    `SPECIFICATION`,
+    `  Trim size ........ ${trimW} x ${trimH} mm`,
+    `  Bleed ............ ${bleed} mm on all sides`,
+    `  Interior page .... ${iW} x ${iH} mm (trim + bleed), ${n} page${n > 1 ? "s" : ""}`,
+    `  Cover sheet ...... ${cW} x ${cH} mm (2x trim + ${spine} mm spine + bleed)`,
+    `  Resolution ....... 300 DPI`,
+    `  Colour ........... RGB (epubli converts to CMYK for printing)`,
+    `  Transparency ..... none (flattened)`,
+    ``,
+    `HOW TO UPLOAD`,
+    `  1. Go to epubli.com -> Fotobuch and start a photo book at ${trimW / 10} x ${trimH / 10} cm (${trimW} x ${trimH} mm).`,
+    `  2. Upload interior.pdf as the content, cover.pdf as the cover.`,
+    `  3. Review epubli's on-screen Druckvorschau before ordering.`,
+    ``,
+    `IMPORTANT — COVER SPINE`,
+    `  The spine width (${spine} mm) is an ESTIMATE based on page count.`,
+    `  epubli's exact spine depends on your chosen product, paper and binding.`,
+    `  Download epubli's cover template for your product and adjust the spine`,
+    `  value in Bindery's Export dialog if it differs, then re-export.`,
+    `  Cover content: front = page 1, back = last page, spine = solid + title.`,
+    ``,
+  ].join("\n");
+}
+
+async function exportPackage(opts, onProgress) {
+  const interior = await exportPDF(opts, (f) => onProgress && onProgress(f * 0.72));
+  if (onProgress) onProgress(0.74);
+  const cover = makeCoverPDF(opts);
+  if (onProgress) onProgress(0.9);
+  const files = [
+    { name: "interior.pdf", data: new Uint8Array(interior.output("arraybuffer")) },
+    { name: "cover.pdf", data: new Uint8Array(cover.output("arraybuffer")) },
+    { name: "README-epubli.txt", data: new TextEncoder().encode(buildEpubliReadme(opts)) },
+  ];
+  const blob = zipStore(files);
+  if (onProgress) onProgress(1);
+  return blob;
+}
+
+function downloadBlob(blob, name) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+async function runPackage() {
+  const btns = ["#exportGo", "#exportCancel", "#exportPrint", "#exportPackage"].map($);
+  btns.forEach((b) => (b.disabled = true));
+  $("#exProgress").hidden = false; setExBar(0.02, "Rendering pages…");
+  try {
+    const blob = await exportPackage(currentExportGeo(), (f) => setExBar(f, f < 0.72 ? `Rendering pages… ${Math.round(f * 100)}%` : "Building cover & zipping…"));
+    const base = (project.title || "photobook").replace(/[^\w\- ]+/g, "").trim().replace(/\s+/g, "-") || "photobook";
+    downloadBlob(blob, base + "-epubli.zip");
+    toast("epubli package (.zip) downloaded — interior + cover + notes.");
+    $("#exportModal").hidden = true;
+  } catch (err) {
+    console.error(err);
+    toast("Package export failed: " + ((err && err.message) || err));
   } finally {
     btns.forEach((b) => (b.disabled = false));
     $("#exProgress").hidden = true; setExBar(0, "");
@@ -1132,8 +1301,9 @@ function wireGlobal() {
   });
   $("#exportCancel").addEventListener("click", () => { $("#exportModal").hidden = true; });
   $("#exportGo").addEventListener("click", runExport);
+  $("#exportPackage").addEventListener("click", runPackage);
   $("#exportPrint").addEventListener("click", printExport);
-  ["#exSize", "#exBleed", "#exQuality", "#exCustomW", "#exCustomH"].forEach((s) => {
+  ["#exSize", "#exBleed", "#exQuality", "#exCustomW", "#exCustomH", "#exSpine"].forEach((s) => {
     const node = $(s);
     if (node) { node.addEventListener("input", updateExportSummary); node.addEventListener("change", updateExportSummary); }
   });
@@ -1197,6 +1367,7 @@ document.addEventListener("DOMContentLoaded", init);
 window.Bindery = {
   get project() { return project; },
   set project(p) { if (p && p.pages) { project = p; currentPageIndex = 0; computeScale(); render(); renderSpines(); refreshInspector(); } },
-  exportPDF, renderPageToCanvas, preloadAll,
+  exportPDF, renderPageToCanvas, renderCoverToCanvas, preloadAll,
+  exportPackage, makeCoverPDF, zipStore,
 };
 })();
